@@ -481,20 +481,6 @@ func (s *AppServer) handleListPublishTasks(ctx context.Context, args PublishTask
 	return jsonToolResult(s.publishTasks.ListTasks(args.Status, args.Limit))
 }
 
-// handleGetRuntimeLogs 查询进程内运行日志
-func (s *AppServer) handleGetRuntimeLogs(ctx context.Context, args RuntimeLogsArgs) *MCPToolResult {
-	_ = ctx
-
-	query := RuntimeLogQuery{
-		Tail:         args.Tail,
-		Contains:     args.Contains,
-		SinceSeconds: args.SinceSeconds,
-	}
-
-	logrus.Infof("MCP: 查询运行日志 - tail=%d contains=%q since_seconds=%d", query.Tail, query.Contains, query.SinceSeconds)
-	return jsonToolResult(s.runtimeLogsPayload(query))
-}
-
 // handlePublishContent 处理发布内容
 func (s *AppServer) handlePublishContent(ctx context.Context, args map[string]interface{}) *MCPToolResult {
 	_ = ctx
