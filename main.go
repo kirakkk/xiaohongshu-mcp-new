@@ -49,7 +49,10 @@ func main() {
 	xiaohongshuService := NewXiaohongshuService()
 
 	// 创建并启动应用服务器
-	appServer := NewAppServer(xiaohongshuService, runtimeLogStore)
+	appServer, err := NewAppServer(xiaohongshuService, runtimeLogStore)
+	if err != nil {
+		logrus.Fatalf("failed to create app server: %v", err)
+	}
 	if err := appServer.Start(port); err != nil {
 		logrus.Fatalf("failed to run server: %v", err)
 	}

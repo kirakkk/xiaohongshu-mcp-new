@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/go-rod/rod"
@@ -21,6 +22,12 @@ import (
 // XiaohongshuService 小红书业务服务
 type XiaohongshuService struct {
 	browserSlots chan struct{}
+}
+
+type browserTaskResult[T any] struct {
+	value      T
+	err        error
+	panicValue any
 }
 
 // NewXiaohongshuService 创建小红书服务实例
@@ -58,59 +65,132 @@ func (s *XiaohongshuService) releaseBrowserSlot(op string) {
 }
 
 func (s *XiaohongshuService) withBrowserPage(ctx context.Context, op string, fn func(*rod.Page) error) (err error) {
-	if err := s.acquireBrowserSlot(ctx, op); err != nil {
-		return err
-	}
-	defer s.releaseBrowserSlot(op)
-
-	b := newBrowser()
-	defer b.Close()
-
-	page := b.NewPage()
-	defer page.Close()
-
-	defer func() {
-		if r := recover(); r != nil {
-			if cause := cancellationCause(ctx, r); cause != nil {
-				logrus.Infof("browser operation canceled: op=%s err=%v", op, cause)
-				err = cause
-				return
-			}
-			panic(r)
-		}
-	}()
-
-	err = fn(page)
+	_, err = withBrowserPageValue(s, ctx, op, func(page *rod.Page) (struct{}, error) {
+		return struct{}{}, fn(page)
+	})
 	return err
 }
 
 func withBrowserPageValue[T any](s *XiaohongshuService, ctx context.Context, op string, fn func(*rod.Page) (T, error)) (result T, err error) {
+	xiaohongshu.ReportPublishProgress(ctx, nil, "browser_slot_wait_started", "开始等待浏览器任务槽位", false, map[string]any{
+		"op": op,
+	})
 	if err := s.acquireBrowserSlot(ctx, op); err != nil {
 		return result, err
 	}
 	defer s.releaseBrowserSlot(op)
+	xiaohongshu.ReportPublishProgress(ctx, nil, "browser_slot_acquired", "已获取浏览器任务槽位", false, map[string]any{
+		"op": op,
+	})
 
 	b := newBrowser()
-	defer b.Close()
-
+	xiaohongshu.ReportPublishProgress(ctx, nil, "browser_created", "浏览器实例已创建", false, map[string]any{
+		"op": op,
+	})
 	page := b.NewPage()
-	defer page.Close()
+	xiaohongshu.ReportPublishProgress(ctx, page, "page_created", "浏览器页面已创建", true, map[string]any{
+		"op": op,
+	})
+	cleanup := newBrowserPageCleanup(op, b, page)
+	defer cleanup()
 
-	defer func() {
-		if r := recover(); r != nil {
-			if cause := cancellationCause(ctx, r); cause != nil {
-				logrus.Infof("browser operation canceled: op=%s err=%v", op, cause)
-				err = cause
-				var zero T
-				result = zero
-				return
+	resultCh := make(chan browserTaskResult[T], 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if cause := cancellationCause(ctx, r); cause != nil {
+					logrus.Infof("browser operation canceled: op=%s err=%v", op, cause)
+					resultCh <- browserTaskResult[T]{err: cause}
+					return
+				}
+
+				resultCh <- browserTaskResult[T]{panicValue: r}
 			}
-			panic(r)
+		}()
+
+		value, callErr := fn(page)
+		resultCh <- browserTaskResult[T]{
+			value: value,
+			err:   callErr,
 		}
 	}()
 
-	result, err = fn(page)
-	return result, err
+	select {
+	case taskResult := <-resultCh:
+		if taskResult.panicValue != nil {
+			panic(taskResult.panicValue)
+		}
+		return taskResult.value, taskResult.err
+	case <-ctx.Done():
+		logrus.Warnf("browser context canceled, forcing cleanup: op=%s err=%v", op, ctx.Err())
+		xiaohongshu.ReportPublishProgress(ctx, page, "browser_context_canceled", "浏览器任务上下文已取消，开始强制清理", true, map[string]any{
+			"op":    op,
+			"error": fmt.Sprintf("%v", ctx.Err()),
+		})
+		cleanup()
+
+		select {
+		case taskResult := <-resultCh:
+			if taskResult.panicValue != nil {
+				if cause := cancellationCause(ctx, taskResult.panicValue); cause != nil {
+					return result, cause
+				}
+				panic(taskResult.panicValue)
+			}
+
+			if cause := cancellationCause(ctx, taskResult.err); cause != nil {
+				return result, cause
+			}
+			if taskResult.err != nil {
+				return result, taskResult.err
+			}
+			return result, ctx.Err()
+		case <-time.After(10 * time.Second):
+			logrus.Warnf("browser cleanup grace period exceeded after cancellation: op=%s err=%v", op, ctx.Err())
+			return result, ctx.Err()
+		}
+	}
+}
+
+func newBrowserPageCleanup(op string, b *headless_browser.Browser, page *rod.Page) func() {
+	var once sync.Once
+
+	return func() {
+		once.Do(func() {
+			safeClosePage(op, page)
+			safeCloseBrowser(op, b)
+		})
+	}
+}
+
+func safeClosePage(op string, page *rod.Page) {
+	if page == nil {
+		return
+	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			logrus.Debugf("panic ignored while closing page: op=%s err=%v", op, r)
+		}
+	}()
+
+	if err := page.Close(); err != nil {
+		logrus.Debugf("page close returned error: op=%s err=%v", op, err)
+	}
+}
+
+func safeCloseBrowser(op string, b *headless_browser.Browser) {
+	if b == nil {
+		return
+	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			logrus.Debugf("panic ignored while closing browser: op=%s err=%v", op, r)
+		}
+	}()
+
+	b.Close()
 }
 
 // PublishRequest 发布请求
@@ -129,6 +209,9 @@ type PublishRequest struct {
 type LoginStatusResponse struct {
 	IsLoggedIn bool   `json:"is_logged_in"`
 	Username   string `json:"username,omitempty"`
+	Verified   bool   `json:"verified"`
+	Source     string `json:"source,omitempty"`
+	Message    string `json:"message,omitempty"`
 }
 
 // LoginQrcodeResponse 登录扫码二维码
@@ -189,10 +272,27 @@ func (s *XiaohongshuService) DeleteCookies(ctx context.Context) error {
 
 // CheckLoginStatus 检查登录状态
 func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (*LoginStatusResponse, error) {
-	return withBrowserPageValue(s, ctx, "check_login_status", func(page *rod.Page) (*LoginStatusResponse, error) {
+	cookiePath := cookies.GetCookiesFilePath()
+	if _, err := os.Stat(cookiePath); err != nil {
+		if os.IsNotExist(err) {
+			return &LoginStatusResponse{
+				IsLoggedIn: false,
+				Username:   configs.Username,
+				Verified:   true,
+				Source:     "cookie_file",
+				Message:    "cookies 文件不存在，需要重新登录",
+			}, nil
+		}
+		return nil, fmt.Errorf("检查 cookies 文件失败: %w", err)
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+
+	response, err := withBrowserPageValue(s, checkCtx, "check_login_status", func(page *rod.Page) (*LoginStatusResponse, error) {
 		loginAction := xiaohongshu.NewLogin(page)
 
-		isLoggedIn, err := loginAction.CheckLoginStatus(ctx)
+		isLoggedIn, err := loginAction.CheckLoginStatus(checkCtx)
 		if err != nil {
 			return nil, err
 		}
@@ -200,10 +300,25 @@ func (s *XiaohongshuService) CheckLoginStatus(ctx context.Context) (*LoginStatus
 		response := &LoginStatusResponse{
 			IsLoggedIn: isLoggedIn,
 			Username:   configs.Username,
+			Verified:   true,
+			Source:     "browser",
+			Message:    "浏览器校验登录状态成功",
 		}
 
 		return response, nil
 	})
+	if err == nil {
+		return response, nil
+	}
+
+	logrus.Warnf("browser login status check failed, falling back to cookie presence: %v", err)
+	return &LoginStatusResponse{
+		IsLoggedIn: true,
+		Username:   configs.Username,
+		Verified:   false,
+		Source:     "cookie_file",
+		Message:    "浏览器登录态校验超时或失败；已按 cookies 文件存在返回，发布任务会在执行时再次验证",
+	}, nil
 }
 
 // GetLoginQrcode 获取登录的扫码二维码
@@ -335,7 +450,7 @@ func (s *XiaohongshuService) processImages(images []string) ([]string, error) {
 // publishContent 执行内容发布
 func (s *XiaohongshuService) publishContent(ctx context.Context, content xiaohongshu.PublishImageContent) error {
 	return s.withBrowserPage(ctx, "publish_content", func(page *rod.Page) error {
-		action, err := xiaohongshu.NewPublishImageAction(page)
+		action, err := xiaohongshu.NewPublishImageAction(ctx, page)
 		if err != nil {
 			return err
 		}
@@ -413,7 +528,7 @@ func (s *XiaohongshuService) PublishVideo(ctx context.Context, req *PublishVideo
 // publishVideo 执行视频发布
 func (s *XiaohongshuService) publishVideo(ctx context.Context, content xiaohongshu.PublishVideoContent) error {
 	return s.withBrowserPage(ctx, "publish_video", func(page *rod.Page) error {
-		action, err := xiaohongshu.NewPublishVideoAction(page)
+		action, err := xiaohongshu.NewPublishVideoAction(ctx, page)
 		if err != nil {
 			return err
 		}

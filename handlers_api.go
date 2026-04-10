@@ -112,6 +112,87 @@ func (s *AppServer) runtimeLogsHandler(c *gin.Context) {
 	respondSuccess(c, result, "获取运行日志成功")
 }
 
+// publishTaskStatusHandler 查询发布任务状态
+func (s *AppServer) publishTaskStatusHandler(c *gin.Context) {
+	if s.publishTasks == nil {
+		respondError(c, http.StatusInternalServerError, "PUBLISH_TASKS_UNAVAILABLE",
+			"发布任务管理器未初始化", "publish task manager is not available")
+		return
+	}
+
+	taskID := c.Param("task_id")
+	result, ok := s.publishTasks.GetTaskStatus(taskID, parseOptionalInt(c.Query("event_tail")))
+	if !ok {
+		respondError(c, http.StatusNotFound, "PUBLISH_TASK_NOT_FOUND",
+			"未找到发布任务", taskID)
+		return
+	}
+
+	respondSuccess(c, result, "获取发布任务状态成功")
+}
+
+// publishTaskListHandler 列出最近发布任务
+func (s *AppServer) publishTaskListHandler(c *gin.Context) {
+	if s.publishTasks == nil {
+		respondError(c, http.StatusInternalServerError, "PUBLISH_TASKS_UNAVAILABLE",
+			"发布任务管理器未初始化", "publish task manager is not available")
+		return
+	}
+
+	result := s.publishTasks.ListTasks(c.Query("status"), parseOptionalInt(c.Query("limit")))
+	respondSuccess(c, result, "获取发布任务列表成功")
+}
+
+// publishAsyncHandler 创建异步图文发布任务
+func (s *AppServer) publishAsyncHandler(c *gin.Context) {
+	if s.publishTasks == nil {
+		respondError(c, http.StatusInternalServerError, "PUBLISH_TASKS_UNAVAILABLE",
+			"发布任务管理器未初始化", "publish task manager is not available")
+		return
+	}
+
+	var req PublishRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		respondError(c, http.StatusBadRequest, "INVALID_REQUEST",
+			"请求参数错误", err.Error())
+		return
+	}
+
+	result, err := s.publishTasks.SubmitContentTask(&req)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "PUBLISH_TASK_CREATE_FAILED",
+			"创建发布任务失败", err.Error())
+		return
+	}
+
+	respondSuccess(c, result, "异步发布任务已创建")
+}
+
+// publishVideoAsyncHandler 创建异步视频发布任务
+func (s *AppServer) publishVideoAsyncHandler(c *gin.Context) {
+	if s.publishTasks == nil {
+		respondError(c, http.StatusInternalServerError, "PUBLISH_TASKS_UNAVAILABLE",
+			"发布任务管理器未初始化", "publish task manager is not available")
+		return
+	}
+
+	var req PublishVideoRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		respondError(c, http.StatusBadRequest, "INVALID_REQUEST",
+			"请求参数错误", err.Error())
+		return
+	}
+
+	result, err := s.publishTasks.SubmitVideoTask(&req)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "PUBLISH_TASK_CREATE_FAILED",
+			"创建视频发布任务失败", err.Error())
+		return
+	}
+
+	respondSuccess(c, result, "异步视频发布任务已创建")
+}
+
 // publishHandler 发布内容
 func (s *AppServer) publishHandler(c *gin.Context) {
 	var req PublishRequest

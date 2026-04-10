@@ -32,12 +32,16 @@ type PublishAction struct {
 }
 
 const (
-	urlOfPublic = `https://creator.xiaohongshu.com/publish/publish?source=official`
+	urlOfPublic            = `https://creator.xiaohongshu.com/publish/publish?source=official`
+	publishPageInitTimeout = 90 * time.Second
 )
 
-func NewPublishImageAction(page *rod.Page) (*PublishAction, error) {
+func NewPublishImageAction(ctx context.Context, page *rod.Page) (*PublishAction, error) {
 
-	pp := page.Timeout(300 * time.Second)
+	pp := page.Context(ctx).Timeout(publishPageInitTimeout)
+	reportPublishProgress(ctx, pp, "publish_page_navigation_started", "开始进入小红书发布页", false, map[string]any{
+		"tab": "上传图文",
+	})
 
 	// 使用更稳健的导航和等待策略
 	if err := pp.Navigate(urlOfPublic); err != nil {
@@ -48,23 +52,32 @@ func NewPublishImageAction(page *rod.Page) (*PublishAction, error) {
 	if err := pp.WaitLoad(); err != nil {
 		logrus.Warnf("等待页面加载出现问题: %v，继续尝试", err)
 	}
-	time.Sleep(2 * time.Second)
+	if err := sleepWithContext(ctx, 2*time.Second); err != nil {
+		return nil, err
+	}
 
 	// 等待页面稳定
 	if err := pp.WaitDOMStable(time.Second, 0.1); err != nil {
 		logrus.Warnf("等待 DOM 稳定出现问题: %v，继续尝试", err)
 	}
-	time.Sleep(1 * time.Second)
+	if err := sleepWithContext(ctx, time.Second); err != nil {
+		return nil, err
+	}
 
 	if err := mustClickPublishTab(pp, "上传图文"); err != nil {
 		logrus.Errorf("点击上传图文 TAB 失败: %v", err)
 		return nil, err
 	}
+	reportPublishProgress(ctx, pp, "publish_page_ready", "发布页已加载并切换到上传图文", true, map[string]any{
+		"tab": "上传图文",
+	})
 
-	time.Sleep(1 * time.Second)
+	if err := sleepWithContext(ctx, time.Second); err != nil {
+		return nil, err
+	}
 
 	return &PublishAction{
-		page: pp,
+		page: page,
 	}, nil
 }
 
@@ -84,11 +97,23 @@ func (p *PublishAction) Publish(ctx context.Context, content PublishImageContent
 		"visibility", content.Visibility,
 		"products", len(content.Products),
 	)
+	reportPublishProgress(ctx, page, "publish_started", "发布流程开始", true, map[string]any{
+		"title":      content.Title,
+		"images":     len(content.ImagePaths),
+		"tags":       len(content.Tags),
+		"scheduled":  content.ScheduleTime != nil,
+		"original":   content.IsOriginal,
+		"visibility": content.Visibility,
+		"products":   len(content.Products),
+	})
 
 	if err := uploadImages(page, content.ImagePaths); err != nil {
 		return errors.Wrap(err, "小红书上传图片失败")
 	}
 	slog.Info("发布流程: 图片上传阶段完成", "uploaded", len(content.ImagePaths))
+	reportPublishProgress(ctx, page, "images_uploaded", "图片上传阶段完成", true, map[string]any{
+		"count": len(content.ImagePaths),
+	})
 
 	tags := content.Tags
 	if len(tags) >= 10 {
@@ -99,7 +124,7 @@ func (p *PublishAction) Publish(ctx context.Context, content PublishImageContent
 	logrus.Infof("发布内容: title=%s, images=%v, tags=%v, schedule=%v, original=%v, visibility=%s, products=%v", content.Title, len(content.ImagePaths), tags, content.ScheduleTime, content.IsOriginal, content.Visibility, content.Products)
 	slog.Info("发布流程: 开始填写并提交发布表单")
 
-	if err := submitPublish(page, content.Title, content.Content, tags, content.ScheduleTime, content.IsOriginal, content.Visibility, content.Products); err != nil {
+	if err := submitPublish(ctx, page, content.Title, content.Content, tags, content.ScheduleTime, content.IsOriginal, content.Visibility, content.Products); err != nil {
 		return errors.Wrap(err, "小红书发布失败")
 	}
 
@@ -112,6 +137,18 @@ func formatScheduleTime(scheduleTime *time.Time) string {
 		return "immediate"
 	}
 	return scheduleTime.Format(time.RFC3339)
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func removePopCover(page *rod.Page) {
@@ -301,7 +338,7 @@ func waitForUploadComplete(page *rod.Page, expectedCount int) error {
 	return errors.Errorf("第%d张图片上传超时(60s)，请检查网络连接和图片大小", expectedCount)
 }
 
-func submitPublish(page *rod.Page, title, content string, tags []string, scheduleTime *time.Time, isOriginal bool, visibility string, products []string) error {
+func submitPublish(ctx context.Context, page *rod.Page, title, content string, tags []string, scheduleTime *time.Time, isOriginal bool, visibility string, products []string) error {
 	slog.Info("发布流程: 开始填写标题", "title_length", len([]rune(title)))
 	titleElem, err := page.Element("div.d-input input")
 	if err != nil {
@@ -318,6 +355,9 @@ func submitPublish(page *rod.Page, title, content string, tags []string, schedul
 	}
 	slog.Info("检查标题长度：通过")
 	slog.Info("发布流程: 标题填写完成")
+	reportPublishProgress(ctx, page, "title_filled", "标题填写完成", true, map[string]any{
+		"title_length": len([]rune(title)),
+	})
 
 	time.Sleep(1 * time.Second)
 
@@ -330,6 +370,9 @@ func submitPublish(page *rod.Page, title, content string, tags []string, schedul
 		return errors.Wrap(err, "输入正文失败")
 	}
 	slog.Info("发布流程: 正文填写完成")
+	reportPublishProgress(ctx, page, "content_filled", "正文填写完成", true, map[string]any{
+		"content_length": len([]rune(content)),
+	})
 	if err := waitAndClickTitleInput(titleElem); err != nil {
 		return err
 	}
@@ -343,6 +386,11 @@ func submitPublish(page *rod.Page, title, content string, tags []string, schedul
 	}
 	if len(tags) > 0 {
 		slog.Info("发布流程: 标签处理完成", "count", len(tags))
+		reportPublishProgress(ctx, page, "tags_completed", "标签处理完成", true, map[string]any{
+			"count": len(tags),
+		})
+	} else {
+		reportPublishProgress(ctx, page, "tags_skipped", "未设置标签，跳过标签处理", true, nil)
 	}
 
 	time.Sleep(1 * time.Second)
@@ -360,8 +408,12 @@ func submitPublish(page *rod.Page, title, content string, tags []string, schedul
 			return errors.Wrap(err, "设置定时发布失败")
 		}
 		slog.Info("定时发布设置完成", "schedule_time", scheduleTime.Format("2006-01-02 15:04"))
+		reportPublishProgress(ctx, page, "schedule_configured", "定时发布时间设置完成", true, map[string]any{
+			"schedule_time": scheduleTime.Format(time.RFC3339),
+		})
 	} else {
 		slog.Info("发布流程: 立即发布，跳过定时设置")
+		reportPublishProgress(ctx, page, "schedule_skipped", "立即发布，跳过定时设置", false, nil)
 	}
 
 	// 设置可见范围
@@ -370,6 +422,9 @@ func submitPublish(page *rod.Page, title, content string, tags []string, schedul
 		return errors.Wrap(err, "设置可见范围失败")
 	}
 	slog.Info("发布流程: 可见范围设置完成", "visibility", visibility)
+	reportPublishProgress(ctx, page, "visibility_configured", "可见范围设置完成", true, map[string]any{
+		"visibility": visibility,
+	})
 
 	// 处理原创声明
 	if isOriginal {
@@ -378,9 +433,11 @@ func submitPublish(page *rod.Page, title, content string, tags []string, schedul
 			slog.Warn("设置原创声明失败，继续发布", "error", err)
 		} else {
 			slog.Info("已声明原创")
+			reportPublishProgress(ctx, page, "original_configured", "原创声明设置完成", true, nil)
 		}
 	} else {
 		slog.Info("发布流程: 跳过原创声明")
+		reportPublishProgress(ctx, page, "original_skipped", "未声明原创，跳过原创设置", false, nil)
 	}
 
 	// 绑定商品
@@ -394,6 +451,11 @@ func submitPublish(page *rod.Page, title, content string, tags []string, schedul
 	}
 	if len(products) > 0 {
 		slog.Info("发布流程: 商品绑定完成", "count", len(products))
+		reportPublishProgress(ctx, page, "products_bound", "商品绑定完成", true, map[string]any{
+			"count": len(products),
+		})
+	} else {
+		reportPublishProgress(ctx, page, "products_skipped", "未绑定商品，跳过商品处理", false, nil)
 	}
 
 	slog.Info("发布流程: 开始查找发布按钮")
@@ -402,13 +464,16 @@ func submitPublish(page *rod.Page, title, content string, tags []string, schedul
 		return errors.Wrap(err, "查找发布按钮失败")
 	}
 	slog.Info("发布流程: 已找到发布按钮，准备点击")
+	reportPublishProgress(ctx, page, "publish_button_ready", "已找到发布按钮，准备点击", true, nil)
 	if err := submitButton.Click(proto.InputMouseButtonLeft, 1); err != nil {
 		return errors.Wrap(err, "点击发布按钮失败")
 	}
 	slog.Info("发布流程: 已点击发布按钮，等待页面反馈")
+	reportPublishProgress(ctx, page, "publish_clicked", "已点击发布按钮", true, nil)
 
 	time.Sleep(3 * time.Second)
 	slog.Info("发布流程: 点击发布按钮后的等待结束")
+	reportPublishProgress(ctx, page, "publish_click_wait_complete", "点击发布按钮后的等待结束", true, nil)
 	return nil
 }
 

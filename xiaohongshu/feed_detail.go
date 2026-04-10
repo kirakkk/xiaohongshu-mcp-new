@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -66,6 +67,11 @@ type FeedDetailAction struct {
 	page *rod.Page
 }
 
+type noteDetailEntry struct {
+	Note     FeedDetail  `json:"note"`
+	Comments CommentList `json:"comments"`
+}
+
 func NewFeedDetailAction(page *rod.Page) *FeedDetailAction {
 	return &FeedDetailAction{page: page}
 }
@@ -78,35 +84,16 @@ func (f *FeedDetailAction) GetFeedDetail(ctx context.Context, feedID, xsecToken 
 
 func (f *FeedDetailAction) GetFeedDetailWithConfig(ctx context.Context, feedID, xsecToken string, loadAllComments bool, config CommentLoadConfig) (*FeedDetailResponse, error) {
 	page := f.page.Context(ctx).Timeout(10 * time.Minute)
-	url := makeFeedDetailURL(feedID, xsecToken)
 
-	logrus.Infof("打开 feed 详情页: %s", url)
 	logrus.Infof("配置: 点击更多=%v, 回复阈值=%d, 最大评论数=%d, 滚动速度=%s",
 		config.ClickMoreReplies, config.MaxRepliesThreshold, config.MaxCommentItems, config.ScrollSpeed)
 
-	// 使用retry-go处理页面导航和DOM稳定等待
-	err := retry.Do(
-		func() error {
-			page.MustNavigate(url)
-			page.MustWaitDOMStable()
-			return nil
-		},
-		retry.Attempts(3),
-		retry.Delay(500*time.Millisecond),
-		retry.MaxJitter(1000*time.Millisecond),
-		retry.OnRetry(func(n uint, err error) {
-			logrus.Debugf("页面导航重试 #%d: %v", n, err)
-		}),
-	)
+	_, err := navigateFeedDetailWithFallback(page, feedID, xsecToken)
 	if err != nil {
 		logrus.Errorf("页面导航失败: %v", err)
 		return nil, err
 	}
 	sleepRandom(1000, 1000)
-
-	if err := checkPageAccessible(page); err != nil {
-		return nil, err
-	}
 
 	if loadAllComments {
 		if err := f.loadAllCommentsWithConfig(page, config); err != nil {
@@ -794,11 +781,35 @@ func checkPageAccessible(page *rod.Page) error {
 	// 如果有文本但不匹配关键词，返回未知错误
 	trimmedText := strings.TrimSpace(text)
 	if trimmedText != "" {
+		if pageHasNoteDetailState(page) {
+			logrus.Warnf("发现错误提示容器但页面已有笔记详情状态，继续处理: %s", trimmedText)
+			return nil
+		}
 		logrus.Warnf("笔记不可访问（未知原因）: %s", trimmedText)
 		return fmt.Errorf("笔记不可访问: %s", trimmedText)
 	}
 
 	return nil
+}
+
+func pageHasNoteDetailState(page *rod.Page) bool {
+	result, err := page.Timeout(2 * time.Second).Eval(`() => {
+		const map = window.__INITIAL_STATE__ &&
+			window.__INITIAL_STATE__.note &&
+			window.__INITIAL_STATE__.note.noteDetailMap;
+		if (!map || Object.keys(map).length === 0) return false;
+		return Object.values(map).some((entry) => {
+			const note = entry && entry.note;
+			const comments = entry && entry.comments;
+			return !!(note && (note.noteId || note.title || note.desc)) ||
+				!!(comments && Array.isArray(comments.list) && comments.list.length > 0);
+		});
+	}`)
+	if err != nil {
+		return false
+	}
+
+	return result.Value.Bool()
 }
 
 // ========== 数据提取 ==========
@@ -842,10 +853,7 @@ func (f *FeedDetailAction) extractFeedDetail(page *rod.Page, feedID string) (*Fe
 		return nil, errors.ErrNoFeedDetail
 	}
 
-	var noteDetailMap map[string]struct {
-		Note     FeedDetail  `json:"note"`
-		Comments CommentList `json:"comments"`
-	}
+	var noteDetailMap map[string]noteDetailEntry
 
 	if err := json.Unmarshal([]byte(result), &noteDetailMap); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal noteDetailMap: %w", err)
@@ -853,7 +861,20 @@ func (f *FeedDetailAction) extractFeedDetail(page *rod.Page, feedID string) (*Fe
 
 	noteDetail, exists := noteDetailMap[feedID]
 	if !exists {
+		if len(noteDetailMap) == 1 {
+			for key, value := range noteDetailMap {
+				logrus.Warnf("feed %s not found in noteDetailMap, using only available detail key %s", feedID, key)
+				noteDetail = value
+				exists = true
+				break
+			}
+		}
+	}
+	if !exists {
 		return nil, fmt.Errorf("feed %s not found in noteDetailMap", feedID)
+	}
+	if !hasUsableNoteDetail(noteDetail) {
+		return nil, fmt.Errorf("feed %s detail is empty; xsec_token may require a different xsec_source", feedID)
 	}
 
 	return &FeedDetailResponse{
@@ -863,5 +884,159 @@ func (f *FeedDetailAction) extractFeedDetail(page *rod.Page, feedID string) (*Fe
 }
 
 func makeFeedDetailURL(feedID, xsecToken string) string {
-	return fmt.Sprintf("https://www.xiaohongshu.com/explore/%s?xsec_token=%s&xsec_source=pc_feed", feedID, xsecToken)
+	token, source := parseXsecTokenAndSource(xsecToken)
+	return makeFeedDetailURLWithSource(feedID, token, source)
+}
+
+func navigateFeedDetailWithFallback(page *rod.Page, feedID, xsecToken string) (string, error) {
+	var lastErr error
+
+	for _, candidate := range feedDetailURLCandidates(feedID, xsecToken) {
+		logrus.Infof("打开 feed 详情页: %s", candidate.url)
+		err := retry.Do(
+			func() error {
+				page.MustNavigate(candidate.url)
+				page.MustWaitDOMStable()
+				return nil
+			},
+			retry.Attempts(3),
+			retry.Delay(500*time.Millisecond),
+			retry.MaxJitter(1000*time.Millisecond),
+			retry.OnRetry(func(n uint, err error) {
+				logrus.Debugf("页面导航重试 #%d: %v", n, err)
+			}),
+		)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+
+		sleepRandom(1000, 1000)
+		if err := checkPageAccessible(page); err != nil {
+			lastErr = err
+			continue
+		}
+		if pageHasNoteDetailState(page) {
+			logrus.Infof("feed 详情页来源命中: %s", candidate.source)
+			return candidate.source, nil
+		}
+
+		lastErr = fmt.Errorf("feed %s did not expose usable note detail with xsec_source=%s", feedID, candidate.source)
+		logrus.Warn(lastErr)
+	}
+
+	if lastErr == nil {
+		lastErr = fmt.Errorf("feed %s did not expose usable note detail", feedID)
+	}
+	return "", lastErr
+}
+
+type feedDetailURLCandidate struct {
+	source string
+	url    string
+}
+
+func feedDetailURLCandidates(feedID, xsecToken string) []feedDetailURLCandidate {
+	token, explicitSource := parseXsecTokenAndSource(xsecToken)
+	sources := uniqueSources(explicitSource, "pc_feed", "pc_search", "pc_user")
+
+	candidates := make([]feedDetailURLCandidate, 0, len(sources))
+	for _, source := range sources {
+		candidates = append(candidates, feedDetailURLCandidate{
+			source: source,
+			url:    makeFeedDetailURLWithSource(feedID, token, source),
+		})
+	}
+	return candidates
+}
+
+func parseXsecTokenAndSource(raw string) (string, string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "pc_feed"
+	}
+
+	if parsedURL, err := url.Parse(raw); err == nil && parsedURL.Scheme != "" && parsedURL.Host != "" {
+		values := parsedURL.Query()
+		token := values.Get("xsec_token")
+		source := values.Get("xsec_source")
+		if token != "" {
+			if source == "" {
+				source = "pc_feed"
+			}
+			return token, source
+		}
+	}
+
+	if strings.Contains(raw, "&") && !strings.HasPrefix(raw, "xsec_token=") {
+		parts := strings.Split(raw, "&")
+		token := parts[0]
+		source := parseXsecSource(strings.Join(parts[1:], "&"))
+		if decoded, err := url.QueryUnescape(token); err == nil {
+			token = decoded
+		}
+		if source == "" {
+			source = "pc_feed"
+		}
+		return token, source
+	}
+
+	if strings.Contains(raw, "xsec_token=") || strings.Contains(raw, "xsec_source=") {
+		values, err := url.ParseQuery(strings.TrimPrefix(raw, "?"))
+		if err == nil {
+			token := values.Get("xsec_token")
+			source := values.Get("xsec_source")
+			if token == "" {
+				token = raw
+			}
+			if source == "" {
+				source = "pc_feed"
+			}
+			return token, source
+		}
+	}
+
+	if decoded, err := url.QueryUnescape(raw); err == nil {
+		raw = decoded
+	}
+	return raw, "pc_feed"
+}
+
+func parseXsecSource(query string) string {
+	values, err := url.ParseQuery(query)
+	if err != nil {
+		return ""
+	}
+	return values.Get("xsec_source")
+}
+
+func makeFeedDetailURLWithSource(feedID, xsecToken, source string) string {
+	if source == "" {
+		source = "pc_feed"
+	}
+	values := url.Values{}
+	values.Set("xsec_token", xsecToken)
+	values.Set("xsec_source", source)
+	return fmt.Sprintf("https://www.xiaohongshu.com/explore/%s?%s", feedID, values.Encode())
+}
+
+func uniqueSources(sources ...string) []string {
+	seen := make(map[string]bool, len(sources))
+	result := make([]string, 0, len(sources))
+	for _, source := range sources {
+		source = strings.TrimSpace(source)
+		if source == "" || seen[source] {
+			continue
+		}
+		seen[source] = true
+		result = append(result, source)
+	}
+	return result
+}
+
+func hasUsableNoteDetail(detail noteDetailEntry) bool {
+	return detail.Note.NoteID != "" ||
+		detail.Note.Title != "" ||
+		detail.Note.Desc != "" ||
+		len(detail.Comments.List) > 0
 }

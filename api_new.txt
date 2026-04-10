@@ -1,0 +1,331 @@
+xiaohongshu-mcp MCP 工具返回示例
+
+说明：
+- MCP 外层响应通常为：{"content":[{"type":"text","text":"<JSON string>"}],"isError":false}。
+- 下方展示的是 text 字段内解析后的 JSON 内容。
+- get_login_qrcode 未登录时还会额外返回 {"type":"image","mimeType":"image/png","data":"..."}。
+- feed_id、note_id、comment_id、xsec_token、task_id、路径均为示例或脱敏占位。
+- xsec_token 支持原始 token、完整笔记 URL，或形如 "TOKEN&xsec_source=pc_user" 的来源提示；服务端会在 pc_feed、pc_search、pc_user 间自动回退。
+
+1. check_login_status
+{
+  "is_logged_in": true,
+  "username": "xiaohongshu-mcp",
+  "verified": true,
+  "source": "browser",
+  "message": "浏览器校验登录状态成功",
+  "next_tool": ""
+}
+
+2. get_login_qrcode
+已登录：
+{
+  "is_logged_in": true,
+  "timeout": "0s",
+  "message": "当前已处于登录状态"
+}
+
+未登录：
+{
+  "is_logged_in": false,
+  "timeout": "4m0s",
+  "deadline": "2026-04-10 17:40:00",
+  "image_mime_type": "image/png",
+  "message": "请用小红书 App 扫码登录"
+}
+
+3. delete_cookies
+{
+  "success": true,
+  "cookie_path": "/app/data/cookies.json",
+  "message": "Cookies 已成功删除，登录状态已重置。下次操作时需要重新登录。"
+}
+
+4. get_runtime_logs
+{
+  "scope": "进程内运行日志缓冲，仅包含当前 xiaohongshu-mcp 容器启动后的日志。",
+  "tail": 5,
+  "matched": 28,
+  "returned": 5,
+  "truncated": true,
+  "entries": [
+    {
+      "captured_at": "2026-04-10T12:33:13Z",
+      "source": "gin",
+      "message": "[GIN] 2026/04/10 - 12:33:13 | 200 | 13.5s | 172.18.0.1 | POST \"/mcp\""
+    }
+  ]
+}
+
+5. publish_content
+{
+  "task_id": "xhs-20260410T123313.986844388",
+  "status": "queued",
+  "type": "image",
+  "message": "发布任务已创建并在后台执行。请持续调用 get_publish_task_status 查询，直到状态变为 published、scheduled、failed 或 manual_review。",
+  "poll_after_seconds": 5,
+  "next_tool": "get_publish_task_status",
+  "recovery_hint": "如果当前会话丢失了 task_id，可调用 list_publish_tasks 找回最近任务。"
+}
+
+6. publish_with_video
+{
+  "task_id": "xhs-20260410T121601.838871303",
+  "status": "queued",
+  "type": "video",
+  "message": "发布任务已创建并在后台执行。请持续调用 get_publish_task_status 查询，直到状态变为 published、scheduled、failed 或 manual_review。",
+  "poll_after_seconds": 5,
+  "next_tool": "get_publish_task_status",
+  "recovery_hint": "如果当前会话丢失了 task_id，可调用 list_publish_tasks 找回最近任务。"
+}
+
+7. get_publish_task_status
+发布成功终态：
+{
+  "task_id": "xhs-20260410T032745.126530238",
+  "type": "image",
+  "status": "published",
+  "title": "让AI做SBTI，结果是…",
+  "content_preview": "示例正文预览",
+  "created_at": "2026-04-10T03:27:45.126529748Z",
+  "updated_at": "2026-04-10T03:29:10.40913088Z",
+  "started_at": "2026-04-10T03:27:45.128100000Z",
+  "completed_at": "2026-04-10T03:29:10.408908845Z",
+  "attempt": 1,
+  "max_attempts": 2,
+  "retryable": false,
+  "last_step": "published",
+  "last_message": "已确认发布成功并拿到 note_id 回执",
+  "note_id": "NOTE_ID_PLACEHOLDER",
+  "post_id": "NOTE_ID_PLACEHOLDER",
+  "xsec_token": "XSEC_TOKEN_PLACEHOLDER",
+  "note_url": "https://www.xiaohongshu.com/explore/NOTE_ID_PLACEHOLDER?xsec_token=XSEC_TOKEN_PLACEHOLDER&xsec_source=pc_feed",
+  "latest_screenshot_path": "/app/images/xhs-publish/xhs-20260410T032745.126530238/01-publish_click_wait_complete-20260410T032855.png",
+  "screenshot_paths": [
+    "/app/images/xhs-publish/xhs-20260410T032745.126530238/01-page_created-20260410T032746.png",
+    "/app/images/xhs-publish/xhs-20260410T032745.126530238/01-publish_clicked-20260410T032852.png"
+  ],
+  "events": [
+    {
+      "at": "2026-04-10T03:28:52.128634278Z",
+      "attempt": 1,
+      "step": "publish_clicked",
+      "message": "已点击发布按钮",
+      "elapsed_ms": 67000,
+      "screenshot_path": "/app/images/xhs-publish/xhs-20260410T032745.126530238/01-publish_clicked-20260410T032852.png"
+    },
+    {
+      "at": "2026-04-10T03:29:10.40913088Z",
+      "attempt": 1,
+      "step": "published",
+      "message": "已确认发布成功并拿到 note_id 回执",
+      "elapsed_ms": 85000
+    }
+  ],
+  "baseline_feed_ids": [
+    "BASELINE_NOTE_ID_1",
+    "BASELINE_NOTE_ID_2"
+  ],
+  "publish_clicked_at": "2026-04-10T03:28:52.128634278Z",
+  "verification_started_at": "2026-04-10T03:28:55.601738915Z",
+  "verify_polls": 1
+}
+
+失败终态：
+{
+  "task_id": "xhs-20260410T123313.986844388",
+  "type": "image",
+  "status": "failed",
+  "attempt": 2,
+  "max_attempts": 2,
+  "retryable": false,
+  "last_step": "failed",
+  "last_message": "发布失败，且已达到最大重试次数",
+  "error": "小红书上传图片失败: 没有可访问的本地图片文件",
+  "error_class": "errors.withstack",
+  "latest_screenshot_path": "/app/images/xhs-publish/xhs-20260410T123313.986844388/02-publish_failed-20260410T123445.png"
+}
+
+8. list_publish_tasks
+{
+  "limit": 3,
+  "total": 3,
+  "items": [
+    {
+      "task_id": "xhs-20260410T032745.126530238",
+      "status": "published",
+      "type": "image",
+      "title": "让AI做SBTI，结果是…",
+      "attempt": 1,
+      "max_attempts": 2,
+      "last_step": "published",
+      "last_message": "已确认发布成功并拿到 note_id 回执",
+      "created_at": "2026-04-10T03:27:45.126529748Z",
+      "updated_at": "2026-04-10T03:29:10.40913088Z",
+      "completed_at": "2026-04-10T03:29:10.408908845Z",
+      "note_id": "NOTE_ID_PLACEHOLDER",
+      "note_url": "https://www.xiaohongshu.com/explore/NOTE_ID_PLACEHOLDER?xsec_token=XSEC_TOKEN_PLACEHOLDER&xsec_source=pc_feed",
+      "latest_screenshot_path": "/app/images/xhs-publish/xhs-20260410T032745.126530238/01-publish_click_wait_complete-20260410T032855.png"
+    }
+  ]
+}
+
+9. list_feeds
+{
+  "feeds": [
+    {
+      "xsecToken": "XSEC_TOKEN_PLACEHOLDER",
+      "id": "NOTE_ID_PLACEHOLDER",
+      "modelType": "note",
+      "noteCard": {
+        "type": "normal",
+        "displayTitle": "示例笔记标题",
+        "user": {
+          "userId": "USER_ID_PLACEHOLDER",
+          "nickname": "示例作者",
+          "avatar": "https://example.com/avatar.webp"
+        },
+        "interactInfo": {
+          "liked": false,
+          "likedCount": "75",
+          "commentCount": "3",
+          "collected": false
+        }
+      },
+      "index": 0
+    }
+  ],
+  "count": 1
+}
+
+10. search_feeds
+{
+  "keyword": "AI",
+  "count": 1,
+  "items": [
+    {
+      "id": "NOTE_ID_PLACEHOLDER",
+      "xsec_token": "XSEC_TOKEN_PLACEHOLDER",
+      "title": "全球AI产业十层冰山图",
+      "type": "normal",
+      "author": {
+        "user_id": "USER_ID_PLACEHOLDER",
+        "nickname": "示例作者"
+      },
+      "stats": {
+        "liked": false,
+        "liked_count": "100",
+        "comment_count": "10",
+        "collected": false
+      }
+    }
+  ]
+}
+
+11. get_feed_detail
+{
+  "feed_id": "NOTE_ID_PLACEHOLDER",
+  "data": {
+    "note": {
+      "noteId": "NOTE_ID_PLACEHOLDER",
+      "xsecToken": "XSEC_TOKEN_PLACEHOLDER",
+      "title": "示例笔记标题",
+      "desc": "示例正文",
+      "type": "normal",
+      "user": {
+        "userId": "USER_ID_PLACEHOLDER",
+        "nickname": "示例作者"
+      },
+      "interactInfo": {
+        "liked": false,
+        "likedCount": "1",
+        "commentCount": "3",
+        "collected": false
+      }
+    },
+    "comments": {
+      "list": [
+        {
+          "id": "COMMENT_ID_PLACEHOLDER",
+          "noteId": "NOTE_ID_PLACEHOLDER",
+          "content": "示例评论",
+          "userInfo": {
+            "userId": "USER_ID_PLACEHOLDER",
+            "nickname": "示例用户"
+          },
+          "subCommentCount": "1",
+          "subComments": [
+            {
+              "id": "SUB_COMMENT_ID_PLACEHOLDER",
+              "content": "示例回复",
+              "userInfo": {
+                "userId": "USER_ID_PLACEHOLDER",
+                "nickname": "示例用户"
+              }
+            }
+          ]
+        }
+      ],
+      "hasMore": false
+    }
+  }
+}
+
+12. user_profile
+{
+  "userBasicInfo": {
+    "gender": 2,
+    "ipLocation": "北京",
+    "desc": "示例个人简介",
+    "nickname": "KK说AI",
+    "redId": "11416631469"
+  },
+  "interactions": [
+    {
+      "type": "fans",
+      "name": "粉丝",
+      "count": "15"
+    }
+  ],
+  "feeds": [
+    {
+      "xsecToken": "XSEC_TOKEN_PLACEHOLDER",
+      "id": "NOTE_ID_PLACEHOLDER",
+      "noteCard": {
+        "displayTitle": "示例笔记标题"
+      }
+    }
+  ]
+}
+
+13. post_comment_to_feed
+{
+  "feed_id": "NOTE_ID_PLACEHOLDER",
+  "success": true,
+  "message": "评论发表成功"
+}
+
+14. reply_comment_in_feed
+{
+  "feed_id": "NOTE_ID_PLACEHOLDER",
+  "target_comment_id": "COMMENT_ID_PLACEHOLDER",
+  "target_user_id": "",
+  "success": true,
+  "message": "评论回复成功"
+}
+
+15. like_feed
+{
+  "action": "取消点赞",
+  "feed_id": "NOTE_ID_PLACEHOLDER",
+  "success": true,
+  "message": "取消点赞成功或未点赞"
+}
+
+16. favorite_feed
+{
+  "action": "取消收藏",
+  "feed_id": "NOTE_ID_PLACEHOLDER",
+  "success": true,
+  "message": "取消收藏成功或未收藏"
+}

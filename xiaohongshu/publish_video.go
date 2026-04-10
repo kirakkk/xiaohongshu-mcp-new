@@ -25,8 +25,11 @@ type PublishVideoContent struct {
 }
 
 // NewPublishVideoAction 进入发布页并切换到"上传视频"
-func NewPublishVideoAction(page *rod.Page) (*PublishAction, error) {
-	pp := page.Timeout(300 * time.Second)
+func NewPublishVideoAction(ctx context.Context, page *rod.Page) (*PublishAction, error) {
+	pp := page.Context(ctx).Timeout(300 * time.Second)
+	reportPublishProgress(ctx, pp, "publish_page_navigation_started", "开始进入小红书发布页", false, map[string]any{
+		"tab": "上传视频",
+	})
 
 	if err := pp.Navigate(urlOfPublic); err != nil {
 		return nil, errors.Wrap(err, "导航到发布页面失败")
@@ -36,18 +39,27 @@ func NewPublishVideoAction(page *rod.Page) (*PublishAction, error) {
 	if err := pp.WaitLoad(); err != nil {
 		logrus.Warnf("等待页面加载出现问题: %v，继续尝试", err)
 	}
-	time.Sleep(2 * time.Second)
+	if err := sleepWithContext(ctx, 2*time.Second); err != nil {
+		return nil, err
+	}
 
 	if err := pp.WaitDOMStable(time.Second, 0.1); err != nil {
 		logrus.Warnf("等待 DOM 稳定出现问题: %v，继续尝试", err)
 	}
-	time.Sleep(1 * time.Second)
+	if err := sleepWithContext(ctx, time.Second); err != nil {
+		return nil, err
+	}
 
 	if err := mustClickPublishTab(pp, "上传视频"); err != nil {
 		return nil, errors.Wrap(err, "切换到上传视频失败")
 	}
+	reportPublishProgress(ctx, pp, "publish_page_ready", "发布页已加载并切换到上传视频", true, map[string]any{
+		"tab": "上传视频",
+	})
 
-	time.Sleep(1 * time.Second)
+	if err := sleepWithContext(ctx, time.Second); err != nil {
+		return nil, err
+	}
 
 	return &PublishAction{page: pp}, nil
 }
@@ -59,12 +71,22 @@ func (p *PublishAction) PublishVideo(ctx context.Context, content PublishVideoCo
 	}
 
 	page := p.page.Context(ctx)
+	reportPublishProgress(ctx, page, "publish_started", "视频发布流程开始", true, map[string]any{
+		"title":      content.Title,
+		"tags":       len(content.Tags),
+		"scheduled":  content.ScheduleTime != nil,
+		"visibility": content.Visibility,
+		"products":   len(content.Products),
+	})
 
 	if err := uploadVideo(page, content.VideoPath); err != nil {
 		return errors.Wrap(err, "小红书上传视频失败")
 	}
+	reportPublishProgress(ctx, page, "video_uploaded", "视频上传与处理完成", true, map[string]any{
+		"video_path": content.VideoPath,
+	})
 
-	if err := submitPublishVideo(page, content.Title, content.Content, content.Tags, content.ScheduleTime, content.Visibility, content.Products); err != nil {
+	if err := submitPublishVideo(ctx, page, content.Title, content.Content, content.Tags, content.ScheduleTime, content.Visibility, content.Products); err != nil {
 		return errors.Wrap(err, "小红书发布失败")
 	}
 	return nil
@@ -132,7 +154,7 @@ func waitForPublishButtonClickable(page *rod.Page) (*rod.Element, error) {
 }
 
 // submitPublishVideo 填写标题、正文、标签并点击发布（等待按钮可点击后再提交）
-func submitPublishVideo(page *rod.Page, title, content string, tags []string, scheduleTime *time.Time, visibility string, products []string) error {
+func submitPublishVideo(ctx context.Context, page *rod.Page, title, content string, tags []string, scheduleTime *time.Time, visibility string, products []string) error {
 	// 标题
 	titleElem, err := page.Element("div.d-input input")
 	if err != nil {
@@ -142,6 +164,9 @@ func submitPublishVideo(page *rod.Page, title, content string, tags []string, sc
 		return errors.Wrap(err, "输入标题失败")
 	}
 	time.Sleep(1 * time.Second)
+	reportPublishProgress(ctx, page, "title_filled", "标题填写完成", true, map[string]any{
+		"title_length": len([]rune(title)),
+	})
 
 	// 正文 + 标签
 	contentElem, ok := getContentElement(page)
@@ -151,11 +176,21 @@ func submitPublishVideo(page *rod.Page, title, content string, tags []string, sc
 	if err := contentElem.Input(content); err != nil {
 		return errors.Wrap(err, "输入正文失败")
 	}
+	reportPublishProgress(ctx, page, "content_filled", "正文填写完成", true, map[string]any{
+		"content_length": len([]rune(content)),
+	})
 	if err := waitAndClickTitleInput(titleElem); err != nil {
 		return err
 	}
 	if err := inputTags(contentElem, tags); err != nil {
 		return err
+	}
+	if len(tags) > 0 {
+		reportPublishProgress(ctx, page, "tags_completed", "标签处理完成", true, map[string]any{
+			"count": len(tags),
+		})
+	} else {
+		reportPublishProgress(ctx, page, "tags_skipped", "未设置标签，跳过标签处理", true, nil)
 	}
 
 	time.Sleep(1 * time.Second)
@@ -166,16 +201,31 @@ func submitPublishVideo(page *rod.Page, title, content string, tags []string, sc
 			return errors.Wrap(err, "设置定时发布失败")
 		}
 		slog.Info("定时发布设置完成", "schedule_time", scheduleTime.Format("2006-01-02 15:04"))
+		reportPublishProgress(ctx, page, "schedule_configured", "定时发布时间设置完成", true, map[string]any{
+			"schedule_time": scheduleTime.Format(time.RFC3339),
+		})
+	} else {
+		reportPublishProgress(ctx, page, "schedule_skipped", "立即发布，跳过定时设置", false, nil)
 	}
 
 	// 设置可见范围
 	if err := setVisibility(page, visibility); err != nil {
 		return errors.Wrap(err, "设置可见范围失败")
 	}
+	reportPublishProgress(ctx, page, "visibility_configured", "可见范围设置完成", true, map[string]any{
+		"visibility": visibility,
+	})
 
 	// 绑定商品
 	if err := bindProducts(page, products); err != nil {
 		return errors.Wrap(err, "绑定商品失败")
+	}
+	if len(products) > 0 {
+		reportPublishProgress(ctx, page, "products_bound", "商品绑定完成", true, map[string]any{
+			"count": len(products),
+		})
+	} else {
+		reportPublishProgress(ctx, page, "products_skipped", "未绑定商品，跳过商品处理", false, nil)
 	}
 
 	// 等待发布按钮可点击
@@ -183,12 +233,15 @@ func submitPublishVideo(page *rod.Page, title, content string, tags []string, sc
 	if err != nil {
 		return err
 	}
+	reportPublishProgress(ctx, page, "publish_button_ready", "发布按钮可点击，准备提交", true, nil)
 
 	// 点击发布
 	if err := btn.Click(proto.InputMouseButtonLeft, 1); err != nil {
 		return errors.Wrap(err, "点击发布按钮失败")
 	}
+	reportPublishProgress(ctx, page, "publish_clicked", "已点击发布按钮", true, nil)
 
 	time.Sleep(3 * time.Second)
+	reportPublishProgress(ctx, page, "publish_click_wait_complete", "点击发布按钮后的等待结束", true, nil)
 	return nil
 }

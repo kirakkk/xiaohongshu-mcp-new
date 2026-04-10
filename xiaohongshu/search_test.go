@@ -11,7 +11,7 @@ import (
 
 func TestSearch(t *testing.T) {
 
-	t.Skip("SKIP: 测试发布")
+	skipBrowserIntegration(t)
 
 	b := browser.NewBrowser(false)
 	defer b.Close()
@@ -37,7 +37,7 @@ func TestSearch(t *testing.T) {
 
 func TestSearchWithFilters(t *testing.T) {
 
-	//t.Skip("SKIP: 测试筛选功能")
+	skipBrowserIntegration(t)
 
 	b := browser.NewBrowser(false)
 	defer b.Close()

@@ -321,20 +321,19 @@ func (s *AppServer) handleCheckLoginStatus(ctx context.Context) *MCPToolResult {
 		}
 	}
 
-	// 根据 IsLoggedIn 判断并返回友好的提示
-	var resultText string
-	if status.IsLoggedIn {
-		resultText = fmt.Sprintf("✅ 已登录\n用户名: %s\n\n你可以使用其他功能了。", status.Username)
-	} else {
-		resultText = fmt.Sprintf("❌ 未登录\n\n请使用 get_login_qrcode 工具获取二维码进行登录。")
+	nextTool := ""
+	if !status.IsLoggedIn {
+		nextTool = "get_login_qrcode"
 	}
 
-	return &MCPToolResult{
-		Content: []MCPContent{{
-			Type: "text",
-			Text: resultText,
-		}},
-	}
+	return jsonToolResult(map[string]any{
+		"is_logged_in": status.IsLoggedIn,
+		"username":     status.Username,
+		"verified":     status.Verified,
+		"source":       status.Source,
+		"message":      status.Message,
+		"next_tool":    nextTool,
+	})
 }
 
 // handleGetLoginQrcode 处理获取登录二维码请求。
@@ -351,9 +350,11 @@ func (s *AppServer) handleGetLoginQrcode(ctx context.Context) *MCPToolResult {
 	}
 
 	if result.IsLoggedIn {
-		return &MCPToolResult{
-			Content: []MCPContent{{Type: "text", Text: "你当前已处于登录状态"}},
-		}
+		return jsonToolResult(map[string]any{
+			"is_logged_in": true,
+			"timeout":      result.Timeout,
+			"message":      "当前已处于登录状态",
+		})
 	}
 
 	now := time.Now()
@@ -365,9 +366,22 @@ func (s *AppServer) handleGetLoginQrcode(ctx context.Context) *MCPToolResult {
 		return now.Add(d).Format("2006-01-02 15:04:05")
 	}()
 
-	// 已登录：文本 + 图片
+	jsonData, err := json.MarshalIndent(map[string]any{
+		"is_logged_in":    false,
+		"timeout":         result.Timeout,
+		"deadline":        deadline,
+		"image_mime_type": "image/png",
+		"message":         "请用小红书 App 扫码登录",
+	}, "", "  ")
+	if err != nil {
+		return &MCPToolResult{
+			Content: []MCPContent{{Type: "text", Text: "登录二维码结果序列化失败: " + err.Error()}},
+			IsError: true,
+		}
+	}
+
 	contents := []MCPContent{
-		{Type: "text", Text: "请用小红书 App 在 " + deadline + " 前扫码登录 👇"},
+		{Type: "text", Text: string(jsonData)},
 		{
 			Type:     "image",
 			MimeType: "image/png",
@@ -390,13 +404,81 @@ func (s *AppServer) handleDeleteCookies(ctx context.Context) *MCPToolResult {
 	}
 
 	cookiePath := cookies.GetCookiesFilePath()
-	resultText := fmt.Sprintf("Cookies 已成功删除，登录状态已重置。\n\n删除的文件路径: %s\n\n下次操作时，需要重新登录。", cookiePath)
-	return &MCPToolResult{
-		Content: []MCPContent{{
-			Type: "text",
-			Text: resultText,
-		}},
+	return jsonToolResult(map[string]any{
+		"success":     true,
+		"cookie_path": cookiePath,
+		"message":     "Cookies 已成功删除，登录状态已重置。下次操作时需要重新登录。",
+	})
+}
+
+// handleGetRuntimeLogs 查询进程内运行日志
+func (s *AppServer) handleGetRuntimeLogs(ctx context.Context, args RuntimeLogsArgs) *MCPToolResult {
+	_ = ctx
+
+	query := RuntimeLogQuery{
+		Tail:         args.Tail,
+		Contains:     args.Contains,
+		SinceSeconds: args.SinceSeconds,
 	}
+
+	logrus.Infof("MCP: 查询运行日志 - tail=%d contains=%q since_seconds=%d", query.Tail, query.Contains, query.SinceSeconds)
+	return jsonToolResult(s.runtimeLogsPayload(query))
+}
+
+// handleGetPublishTaskStatus 查询发布任务状态
+func (s *AppServer) handleGetPublishTaskStatus(ctx context.Context, args PublishTaskStatusArgs) *MCPToolResult {
+	_ = ctx
+
+	if s.publishTasks == nil {
+		return &MCPToolResult{
+			Content: []MCPContent{{
+				Type: "text",
+				Text: "发布任务管理器未初始化",
+			}},
+			IsError: true,
+		}
+	}
+
+	taskID := strings.TrimSpace(args.TaskID)
+	if taskID == "" {
+		return &MCPToolResult{
+			Content: []MCPContent{{
+				Type: "text",
+				Text: "缺少 task_id",
+			}},
+			IsError: true,
+		}
+	}
+
+	result, ok := s.publishTasks.GetTaskStatus(taskID, args.EventTail)
+	if !ok {
+		return &MCPToolResult{
+			Content: []MCPContent{{
+				Type: "text",
+				Text: fmt.Sprintf("未找到发布任务: %s", taskID),
+			}},
+			IsError: true,
+		}
+	}
+
+	return jsonToolResult(result)
+}
+
+// handleListPublishTasks 列出最近发布任务
+func (s *AppServer) handleListPublishTasks(ctx context.Context, args PublishTaskListArgs) *MCPToolResult {
+	_ = ctx
+
+	if s.publishTasks == nil {
+		return &MCPToolResult{
+			Content: []MCPContent{{
+				Type: "text",
+				Text: "发布任务管理器未初始化",
+			}},
+			IsError: true,
+		}
+	}
+
+	return jsonToolResult(s.publishTasks.ListTasks(args.Status, args.Limit))
 }
 
 // handleGetRuntimeLogs 查询进程内运行日志
@@ -415,6 +497,8 @@ func (s *AppServer) handleGetRuntimeLogs(ctx context.Context, args RuntimeLogsAr
 
 // handlePublishContent 处理发布内容
 func (s *AppServer) handlePublishContent(ctx context.Context, args map[string]interface{}) *MCPToolResult {
+	_ = ctx
+
 	logrus.Info("MCP: 发布内容")
 
 	// 解析参数
@@ -466,8 +550,18 @@ func (s *AppServer) handlePublishContent(ctx context.Context, args map[string]in
 		Products:   products,
 	}
 
-	// 执行发布
-	result, err := s.xiaohongshuService.PublishContent(ctx, req)
+	if s.publishTasks == nil {
+		return &MCPToolResult{
+			Content: []MCPContent{{
+				Type: "text",
+				Text: "发布任务管理器未初始化",
+			}},
+			IsError: true,
+		}
+	}
+
+	// 提交后台发布任务
+	result, err := s.publishTasks.SubmitContentTask(req)
 	if err != nil {
 		return &MCPToolResult{
 			Content: []MCPContent{{
@@ -478,17 +572,13 @@ func (s *AppServer) handlePublishContent(ctx context.Context, args map[string]in
 		}
 	}
 
-	resultText := fmt.Sprintf("内容发布成功: %+v", result)
-	return &MCPToolResult{
-		Content: []MCPContent{{
-			Type: "text",
-			Text: resultText,
-		}},
-	}
+	return jsonToolResult(result)
 }
 
 // handlePublishVideo 处理发布视频内容（仅本地单个视频文件）
 func (s *AppServer) handlePublishVideo(ctx context.Context, args map[string]interface{}) *MCPToolResult {
+	_ = ctx
+
 	logrus.Info("MCP: 发布视频内容（本地）")
 
 	title, _ := args["title"].(string)
@@ -538,8 +628,18 @@ func (s *AppServer) handlePublishVideo(ctx context.Context, args map[string]inte
 		Products:   products,
 	}
 
-	// 执行发布
-	result, err := s.xiaohongshuService.PublishVideo(ctx, req)
+	if s.publishTasks == nil {
+		return &MCPToolResult{
+			Content: []MCPContent{{
+				Type: "text",
+				Text: "发布任务管理器未初始化",
+			}},
+			IsError: true,
+		}
+	}
+
+	// 提交后台发布任务
+	result, err := s.publishTasks.SubmitVideoTask(req)
 	if err != nil {
 		return &MCPToolResult{
 			Content: []MCPContent{{
@@ -550,13 +650,7 @@ func (s *AppServer) handlePublishVideo(ctx context.Context, args map[string]inte
 		}
 	}
 
-	resultText := fmt.Sprintf("视频发布成功: %+v", result)
-	return &MCPToolResult{
-		Content: []MCPContent{{
-			Type: "text",
-			Text: resultText,
-		}},
-	}
+	return jsonToolResult(result)
 }
 
 // handleListFeeds 处理获取Feeds列表
@@ -807,7 +901,12 @@ func (s *AppServer) handleLikeFeed(ctx context.Context, args map[string]interfac
 	if unlike {
 		action = "取消点赞"
 	}
-	return &MCPToolResult{Content: []MCPContent{{Type: "text", Text: fmt.Sprintf("%s成功 - Feed ID: %s", action, res.FeedID)}}}
+	return jsonToolResult(map[string]any{
+		"action":  action,
+		"feed_id": res.FeedID,
+		"success": res.Success,
+		"message": res.Message,
+	})
 }
 
 // handleFavoriteFeed 处理收藏/取消收藏
@@ -843,7 +942,12 @@ func (s *AppServer) handleFavoriteFeed(ctx context.Context, args map[string]inte
 	if unfavorite {
 		action = "取消收藏"
 	}
-	return &MCPToolResult{Content: []MCPContent{{Type: "text", Text: fmt.Sprintf("%s成功 - Feed ID: %s", action, res.FeedID)}}}
+	return jsonToolResult(map[string]any{
+		"action":  action,
+		"feed_id": res.FeedID,
+		"success": res.Success,
+		"message": res.Message,
+	})
 }
 
 // handlePostComment 处理发表评论到Feed
@@ -898,14 +1002,7 @@ func (s *AppServer) handlePostComment(ctx context.Context, args map[string]inter
 		}
 	}
 
-	// 返回成功结果，只包含feed_id
-	resultText := fmt.Sprintf("评论发表成功 - Feed ID: %s", result.FeedID)
-	return &MCPToolResult{
-		Content: []MCPContent{{
-			Type: "text",
-			Text: resultText,
-		}},
-	}
+	return jsonToolResult(result)
 }
 
 // handleReplyComment 处理回复评论
@@ -972,12 +1069,5 @@ func (s *AppServer) handleReplyComment(ctx context.Context, args map[string]inte
 		}
 	}
 
-	// 返回成功结果
-	responseText := fmt.Sprintf("评论回复成功 - Feed ID: %s, Comment ID: %s, User ID: %s", result.FeedID, result.TargetCommentID, result.TargetUserID)
-	return &MCPToolResult{
-		Content: []MCPContent{{
-			Type: "text",
-			Text: responseText,
-		}},
-	}
+	return jsonToolResult(result)
 }

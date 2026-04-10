@@ -43,16 +43,11 @@ func newInteractAction(page *rod.Page) *interactAction {
 	return &interactAction{page: page}
 }
 
-func (a *interactAction) preparePage(ctx context.Context, actionType interactActionType, feedID, xsecToken string) *rod.Page {
+func (a *interactAction) preparePage(ctx context.Context, actionType interactActionType, feedID, xsecToken string) (*rod.Page, error) {
 	page := a.page.Context(ctx).Timeout(60 * time.Second)
-	url := makeFeedDetailURL(feedID, xsecToken)
-	logrus.Infof("Opening feed detail page for %s: %s", actionType, url)
-
-	page.MustNavigate(url)
-	page.MustWaitDOMStable()
-	time.Sleep(1 * time.Second)
-
-	return page
+	logrus.Infof("Opening feed detail page for %s", actionType)
+	_, err := navigateFeedDetailWithFallback(page, feedID, xsecToken)
+	return page, err
 }
 
 func (a *interactAction) performClick(page *rod.Page, selector string) {
@@ -85,10 +80,16 @@ func (a *LikeAction) perform(ctx context.Context, feedID, xsecToken string, targ
 		actionType = actionUnlike
 	}
 
-	page := a.preparePage(ctx, actionType, feedID, xsecToken)
+	page, err := a.preparePage(ctx, actionType, feedID, xsecToken)
+	if err != nil {
+		return err
+	}
 
 	liked, _, err := a.getInteractState(page, feedID)
 	if err != nil {
+		if !targetLiked {
+			return fmt.Errorf("无法确认当前点赞状态，已拒绝执行取消点赞以避免误操作: %w", err)
+		}
 		logrus.Warnf("failed to read interact state: %v (continue to try clicking)", err)
 		return a.toggleLike(page, feedID, targetLiked, actionType)
 	}
@@ -161,10 +162,16 @@ func (a *FavoriteAction) perform(ctx context.Context, feedID, xsecToken string, 
 		actionType = actionUnfavorite
 	}
 
-	page := a.preparePage(ctx, actionType, feedID, xsecToken)
+	page, err := a.preparePage(ctx, actionType, feedID, xsecToken)
+	if err != nil {
+		return err
+	}
 
 	_, collected, err := a.getInteractState(page, feedID)
 	if err != nil {
+		if !targetCollected {
+			return fmt.Errorf("无法确认当前收藏状态，已拒绝执行取消收藏以避免误操作: %w", err)
+		}
 		logrus.Warnf("failed to read interact state: %v (continue to try clicking)", err)
 		return a.toggleFavorite(page, feedID, targetCollected, actionType)
 	}
@@ -242,6 +249,12 @@ func (a *interactAction) getInteractState(page *rod.Page, feedID string) (liked 
 
 	detail, ok := noteDetailMap[feedID]
 	if !ok {
+		if len(noteDetailMap) == 1 {
+			for key, value := range noteDetailMap {
+				logrus.Warnf("feed %s not in noteDetailMap, using only available detail key %s", feedID, key)
+				return value.Note.InteractInfo.Liked, value.Note.InteractInfo.Collected, nil
+			}
+		}
 		return false, false, fmt.Errorf("feed %s not in noteDetailMap", feedID)
 	}
 	return detail.Note.InteractInfo.Liked, detail.Note.InteractInfo.Collected, nil

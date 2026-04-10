@@ -110,6 +110,18 @@ type RuntimeLogsArgs struct {
 	SinceSeconds int    `json:"since_seconds,omitempty" jsonschema:"仅返回最近多少秒内的日志，例如600表示最近10分钟"`
 }
 
+// PublishTaskStatusArgs 查询发布任务状态的参数
+type PublishTaskStatusArgs struct {
+	TaskID    string `json:"task_id" jsonschema:"发布任务ID，由 publish_content 或 publish_with_video 返回"`
+	EventTail int    `json:"event_tail,omitempty" jsonschema:"返回最近多少条任务事件，默认20，最大60"`
+}
+
+// PublishTaskListArgs 列出发布任务的参数
+type PublishTaskListArgs struct {
+	Status string `json:"status,omitempty" jsonschema:"按状态过滤，可选：queued、running、retrying、verifying、published、scheduled、failed、manual_review"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"返回最近多少条任务，默认10，最大50"`
+}
+
 // InitMCPServer 初始化 MCP Server
 func InitMCPServer(appServer *AppServer) *mcp.Server {
 	// 创建 MCP Server
@@ -246,11 +258,43 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 		}),
 	)
 
-	// 工具 5: 发布内容
+	// 工具 5: 查询发布任务状态
+	mcp.AddTool(server,
+		&mcp.Tool{
+			Name:        "get_publish_task_status",
+			Description: "查询后台发布任务状态、阶段日志、截图路径和 note_id 回执。发布后必须轮询此工具，直到状态变为 published、scheduled、failed 或 manual_review。",
+			Annotations: &mcp.ToolAnnotations{
+				Title:        "Get Publish Task Status",
+				ReadOnlyHint: true,
+			},
+		},
+		withPanicRecovery("get_publish_task_status", func(ctx context.Context, req *mcp.CallToolRequest, args PublishTaskStatusArgs) (*mcp.CallToolResult, any, error) {
+			result := appServer.handleGetPublishTaskStatus(ctx, args)
+			return convertToMCPResult(result), nil, nil
+		}),
+	)
+
+	// 工具 6: 列出最近发布任务
+	mcp.AddTool(server,
+		&mcp.Tool{
+			Name:        "list_publish_tasks",
+			Description: "列出最近发布任务。若会话中断丢失 task_id，可先调用此工具找回，再用 get_publish_task_status 继续跟踪。",
+			Annotations: &mcp.ToolAnnotations{
+				Title:        "List Publish Tasks",
+				ReadOnlyHint: true,
+			},
+		},
+		withPanicRecovery("list_publish_tasks", func(ctx context.Context, req *mcp.CallToolRequest, args PublishTaskListArgs) (*mcp.CallToolResult, any, error) {
+			result := appServer.handleListPublishTasks(ctx, args)
+			return convertToMCPResult(result), nil, nil
+		}),
+	)
+
+	// 工具 7: 发布内容
 	mcp.AddTool(server,
 		&mcp.Tool{
 			Name:        "publish_content",
-			Description: "发布小红书图文内容",
+			Description: "创建一个后台执行的小红书图文发布任务。该工具会立即返回 task_id，而不是等待浏览器流程结束。调用后必须轮询 get_publish_task_status 直到出现终态。",
 			Annotations: &mcp.ToolAnnotations{
 				Title:           "Publish Content",
 				DestructiveHint: boolPtr(true),
@@ -273,7 +317,7 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 		}),
 	)
 
-	// 工具 6: 获取Feed列表
+	// 工具 8: 获取Feed列表
 	mcp.AddTool(server,
 		&mcp.Tool{
 			Name:        "list_feeds",
@@ -289,7 +333,7 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 		}),
 	)
 
-	// 工具 7: 搜索内容
+	// 工具 9: 搜索内容
 	mcp.AddTool(server,
 		&mcp.Tool{
 			Name:        "search_feeds",
@@ -305,7 +349,7 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 		}),
 	)
 
-	// 工具 8: 获取Feed详情
+	// 工具 10: 获取Feed详情
 	mcp.AddTool(server,
 		&mcp.Tool{
 			Name:        "get_feed_detail",
@@ -351,7 +395,7 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 		}),
 	)
 
-	// 工具 8: 获取用户主页
+	// 工具 11: 获取用户主页
 	mcp.AddTool(server,
 		&mcp.Tool{
 			Name:        "user_profile",
@@ -371,7 +415,7 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 		}),
 	)
 
-	// 工具 9: 发表评论
+	// 工具 12: 发表评论
 	mcp.AddTool(server,
 		&mcp.Tool{
 			Name:        "post_comment_to_feed",
@@ -392,7 +436,7 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 		}),
 	)
 
-	// 工具 10: 回复评论
+	// 工具 13: 回复评论
 	mcp.AddTool(server,
 		&mcp.Tool{
 			Name:        "reply_comment_in_feed",
@@ -422,11 +466,11 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 		},
 	)
 
-	// 工具 11: 发布视频（仅本地文件）
+	// 工具 14: 发布视频（仅本地文件）
 	mcp.AddTool(server,
 		&mcp.Tool{
 			Name:        "publish_with_video",
-			Description: "发布小红书视频内容（仅支持本地单个视频文件）",
+			Description: "创建一个后台执行的小红书视频发布任务。该工具会立即返回 task_id，而不是等待浏览器流程结束。调用后必须轮询 get_publish_task_status 直到出现终态。",
 			Annotations: &mcp.ToolAnnotations{
 				Title:           "Publish Video",
 				DestructiveHint: boolPtr(true),
@@ -447,7 +491,7 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 		}),
 	)
 
-	// 工具 12: 点赞笔记
+	// 工具 15: 点赞笔记
 	mcp.AddTool(server,
 		&mcp.Tool{
 			Name:        "like_feed",
@@ -468,7 +512,7 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 		}),
 	)
 
-	// 工具 13: 收藏笔记
+	// 工具 16: 收藏笔记
 	mcp.AddTool(server,
 		&mcp.Tool{
 			Name:        "favorite_feed",
@@ -489,7 +533,7 @@ func registerTools(server *mcp.Server, appServer *AppServer) {
 		}),
 	)
 
-	logrus.Infof("Registered %d MCP tools", 13)
+	logrus.Infof("Registered %d MCP tools", 16)
 }
 
 // convertToMCPResult 将自定义的 MCPToolResult 转换为官方 SDK 的格式
